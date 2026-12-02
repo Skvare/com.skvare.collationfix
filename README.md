@@ -86,9 +86,33 @@ MariaDB.
 
 This is an [extension for CiviCRM](https://docs.civicrm.org/sysadmin/en/latest/customize/extensions/), licensed under [AGPL-3.0](LICENSE.txt).
 
+## Requirements
+
+* CiviCRM 5.75 or later.
+* MySQL 5.7 / 8.x or MariaDB, with InnoDB tables.
+* The CiviCRM database user needs the `ALTER` privilege on the CiviCRM
+  database, and on the logging database if `CIVICRM_LOGGING_DSN` names a
+  separate one.
+* Single-language and multilingual sites are both supported.
+
+## Installation
+
+Download the latest release from the
+[releases page](https://github.com/Skvare/com.skvare.collationfix/releases)
+(or `git clone` this repository) into your CiviCRM extensions directory,
+then enable **Collation Fix - utf8mb4 Conversion Toolkit** at
+**Administer → System Settings → Extensions**, or from the command line:
+
+```sh
+cv ext:enable com.skvare.collationfix
+```
+
+Enabling it creates one table, `civicrm_collationfix_log` (the audit log),
+and does not change any other table. Uninstalling drops that table.
+
 ## Getting Started
 
-1. Install and enable the extension.
+1. Install and enable the extension (see [Installation](#installation)).
 2. Go to **Administer → System Settings → Collation Fix (utf8mb4)** or visit
    `civicrm/admin/collationfix`.
 3. Optionally pick the **target collation** (default `utf8mb4_unicode_ci`)
@@ -250,10 +274,32 @@ audit ordering, verification failures, API results, composite index sizes,
 detailed-logging tables (logging on/off, separate logging database,
 ARCHIVE log tables, conversion order, the scope report, and leaving a table
 unchanged when its log table fails), table statuses, database-qualified
-statements and the confirmation screen's warnings.
+statements, multilingual query rewriting and the confirmation screen's warnings.
 They complement, rather than replace, conversion tests on disposable MySQL
 and MariaDB databases.
 
 Run `php tests/queue-runner.php` and `node tests/queue-runner.js` for the
 runner hook and response-handling checks. These do not connect to a database
 or execute conversions.
+
+## Support
+
+Report bugs and request features in the
+[issue queue](https://github.com/Skvare/com.skvare.collationfix/issues).
+For paid support or help with a conversion, contact
+[Skvare](https://skvare.com).
+
+## Changelog
+
+### 1.0.1 (2026-12-02)
+
+* Multilingual sites: localized tables (for example `civicrm_option_value`,
+  `civicrm_event`, `civicrm_custom_field`) and their log tables are now
+  analyzed and converted. Previously CiviCRM's multilingual query rewriting
+  pointed the schema reads at the locale views, so these tables were shown as
+  *Blocked* ("Cannot read the schema").
+* First public release: stable status, support link, license holder.
+
+### 1.0.0 (2026-10-19)
+
+* Initial release.

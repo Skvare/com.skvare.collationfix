@@ -1,5 +1,5 @@
 Package: com.skvare.collationfix
-Copyright (C) 2026, FIXME <FIXME>
+Copyright (C) 2026, Skvare <info@skvare.com>
 Licensed under the GNU Affero Public License 3.0 (below).
 
 -------------------------------------------------------------------------------

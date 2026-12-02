@@ -540,7 +540,8 @@ class CRM_Collationfix_Analyzer {
     };
 
     $quotedTable = $this->quoteTable($table);
-    $dao = CRM_Core_DAO::executeQuery("SHOW FULL COLUMNS FROM {$quotedTable}");
+    // No i18n rewrite, see getCreateTable().
+    $dao = CRM_Core_DAO::executeQuery("SHOW FULL COLUMNS FROM {$quotedTable}", [], TRUE, NULL, FALSE, FALSE);
     while ($dao->fetch()) {
       $collation = $dao->Collation;
       $extra = (string) $dao->Extra;
@@ -777,9 +778,15 @@ class CRM_Collationfix_Analyzer {
     return $definitions;
   }
 
-  /** Read canonical DDL; never substitute an empty definition on failure. */
+  /**
+   * Read canonical DDL; never substitute an empty definition on failure.
+   *
+   * On a multilingual site, core's i18n rewrite would turn a localized table
+   * (civicrm_option_value) or its log table into its locale view
+   * (civicrm_option_value_fr_FR), so schema reads, like the ALTER, skip it.
+   */
   protected function getCreateTable($table) {
-    $dao = CRM_Core_DAO::executeQuery("SHOW CREATE TABLE " . $this->quoteTable($table));
+    $dao = CRM_Core_DAO::executeQuery("SHOW CREATE TABLE " . $this->quoteTable($table), [], TRUE, NULL, FALSE, FALSE);
     if (!$dao->fetch() || empty($dao->Create_Table)) {
       throw new CRM_Core_Exception(E::ts('Cannot read the schema of %1.', [1 => $table]));
     }
@@ -900,7 +907,7 @@ class CRM_Collationfix_Analyzer {
         return $tables;
       }
       $dao = CRM_Core_DAO::executeQuery("SHOW TABLE STATUS FROM `" . str_replace('`', '``', $schema) . "`
-        WHERE Name LIKE '" . self::LOG_TABLE_PREFIX . "%' AND Engine IN ('" . implode("', '", self::LOG_TABLE_ENGINES) . "')");
+        WHERE Name LIKE '" . self::LOG_TABLE_PREFIX . "%' AND Engine IN ('" . implode("', '", self::LOG_TABLE_ENGINES) . "')", [], TRUE, NULL, FALSE, FALSE);
       while ($dao->fetch()) {
         if (isset($names[$dao->Name])) {
           $tables[$this->getTableKey($schema, $dao->Name)] = self::tableMeta($dao, $schema, TRUE);

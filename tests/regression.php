@@ -77,9 +77,12 @@ class CRM_Core_DAO {
     if (strpos($sql, 'CHARACTER_SET_NAME IN') !== FALSE) { return self::$mainLegacyCount; }
     throw new Exception('Unexpected scalar query: ' . $sql);
   }
-  public static function executeQuery($sql, $params = [], ...$unused) {
+  /** Queries run with core's i18n rewrite on (the executeQuery default). */
+  public static $i18nRewritten;
+  public static function executeQuery($sql, $params = [], $abort = TRUE, $daoName = NULL, $freeDAO = FALSE, $i18nRewrite = TRUE) {
     $sql = trim($sql);
     self::$queries[] = $sql;
+    if ($i18nRewrite) { self::$i18nRewritten[] = $sql; }
     $schema = $params[1][0] ?? NULL;
     if (strpos($sql, 'SHOW COLLATION') === 0) {
       return new TestRows([['Collation' => 'utf8mb4_unicode_ci'], ['Collation' => 'utf8mb4_general_ci']]);
@@ -222,7 +225,7 @@ function resetFixture() {
   Civi::$logging = FALSE;
   DB::$database = 'test_database';
   CRM_Logging_Schema::$names = [];
-  CRM_Core_DAO::$logTables = CRM_Core_DAO::$legacy = CRM_Core_DAO::$queries = [];
+  CRM_Core_DAO::$logTables = CRM_Core_DAO::$legacy = CRM_Core_DAO::$queries = CRM_Core_DAO::$i18nRewritten = [];
   CRM_Core_DAO::$logColumns = NULL;
   CRM_Core_DAO::$mainLegacyCount = 0;
   CRM_Core_DAO::$failLogStatus = FALSE;
@@ -595,6 +598,18 @@ $tests['a utf8 table with a latin1 column converts the rest and warns'] = functi
 $tests['every statement names its database'] = function () {
   contains("ALTER TABLE `test_database`.`civicrm_probe`\n", analyze()['alter']);
   expect(in_array('SHOW CREATE TABLE `test_database`.`civicrm_probe`', CRM_Core_DAO::$queries, TRUE), 'Schema read without its database');
+};
+$tests['multilingual: schema reads and ALTER bypass the i18n view rewrite'] = function () {
+  // Core rewrites `civicrm_option_value` to its locale view on multilingual
+  // sites; every statement naming a table must opt out of that.
+  enableLogging();
+  CRM_Core_DAO::$logColumns = CRM_Core_DAO::$columns;
+  (new CRM_Collationfix_Analyzer())->analyze();
+  CRM_Collationfix_Converter::convertTable('civicrm_probe');
+  expect(hasAlter(), 'Conversion did not run');
+  foreach (CRM_Core_DAO::$i18nRewritten as $sql) {
+    expect(strpos($sql, '`') === FALSE, 'Table identifier sent through i18n rewrite: ' . $sql);
+  }
 };
 $tests['confirmation shows warnings and index-limit failures'] = function () {
   CRM_Core_DAO::$indexes = [part('varchar', ['charset' => 'utf8', 'char_length' => 768, 'octet_length' => 2304]), part('int')];
