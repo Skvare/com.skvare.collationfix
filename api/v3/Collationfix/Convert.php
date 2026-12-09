@@ -10,7 +10,17 @@ use CRM_Collationfix_ExtensionUtil as E;
 function _civicrm_api3_collationfix_convert_spec(&$spec) {
   $spec['tables'] = [
     'title' => E::ts('Tables'),
-    'description' => E::ts('One or more civicrm_* InnoDB tables, or log tables while detailed logging is enabled ("database.log_civicrm_*" when they are in a separate logging database), as an array or a comma-separated string. Required unless dry_run is set; a dry run without tables analyzes every table.'),
+    'description' => E::ts('One or more civicrm_* InnoDB tables, log tables while detailed logging is enabled, or InnoDB CMS tables, as an array or a comma-separated string. Tables in a separate logging or CMS database are named "database.table". Required unless dry_run is set; a dry run without tables analyzes every table.'),
+  ];
+  $spec['source'] = [
+    'title' => E::ts('Table group'),
+    'description' => E::ts('Dry run only: analyze just one group of tables, "civicrm", "logging" or "cms".'),
+    'type' => CRM_Utils_Type::T_STRING,
+    'options' => [
+      CRM_Collationfix_Analyzer::SOURCE_CIVICRM => E::ts('CiviCRM'),
+      CRM_Collationfix_Analyzer::SOURCE_LOGGING => E::ts('CiviCRM logging'),
+      CRM_Collationfix_Analyzer::SOURCE_CMS => E::ts('CMS'),
+    ],
   ];
   $spec['dry_run'] = [
     'title' => E::ts('Dry run'),
@@ -45,6 +55,10 @@ function civicrm_api3_collationfix_convert($params) {
   if (!$tables && empty($params['dry_run'])) {
     throw new CRM_Core_Exception(E::ts('No tables given.'));
   }
+  $source = (string) ($params['source'] ?? '');
+  if ($source !== '' && empty($params['dry_run'])) {
+    throw new CRM_Core_Exception(E::ts('The source parameter only filters a dry run. Name the tables to convert.'));
+  }
 
   // Check every name before converting anything, so a typo cannot leave the
   // run half-done.
@@ -53,12 +67,25 @@ function civicrm_api3_collationfix_convert($params) {
   if ($unknown) {
     throw new CRM_Core_Exception(E::ts('Not a table this tool converts: %1. Use the names a dry run lists; log tables are included only while detailed logging is enabled.', [1 => implode(', ', $unknown)]));
   }
+  if ($source !== '' && !isset($analyzer->getSources()[$source])) {
+    throw new CRM_Core_Exception(E::ts('Unknown table group: %1.', [1 => $source]));
+  }
 
   $values = [];
   if (!empty($params['dry_run'])) {
-    foreach ($analyzer->analyze($tables ?: NULL) as $table => $item) {
+    $only = $tables ?: NULL;
+    if ($only === NULL && $source !== '') {
+      $only = array_keys(array_filter($analyzer->getTables(), function ($meta) use ($source) {
+        return $meta['Source'] === $source;
+      }));
+    }
+    foreach ($analyzer->analyze($only) as $table => $item) {
+      if ($source !== '' && $item['source'] !== $source) {
+        continue;
+      }
       $values[$table] = [
         'table_name' => $table,
+        'source' => $item['source'],
         'database' => $item['database'],
         'is_log' => $item['is_log'],
         'status' => $item['status'],
@@ -80,11 +107,12 @@ function civicrm_api3_collationfix_convert($params) {
   // Like the UI queue, carry on past a failed table, and convert log tables
   // first; a table whose log table failed in this call is left unchanged.
   // Report failures at the end so CLI callers get a non-zero exit. Every
-  // table converts to the target collation read at the start of the call.
+  // table converts to the target collation of its group read at the start
+  // of the call.
   $failed = [];
   foreach ($analyzer->orderForConversion($tables) as $table) {
     $logTable = $analyzer->getLogTableKey($table);
-    $values[$table] = CRM_Collationfix_Converter::convertTable($table, $analyzer->getTargetCollation(), NULL,
+    $values[$table] = CRM_Collationfix_Converter::convertTable($table, $analyzer->getTargetCollations(), NULL,
       in_array($logTable, $tables, TRUE) ? $logTable : NULL);
     if ($values[$table]['status'] === 'error') {
       $failed[] = $table;

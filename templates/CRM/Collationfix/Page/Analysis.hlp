@@ -65,3 +65,30 @@
   <p>{ts}The largest single query, or single row sent to or from the server, in bytes.{/ts}</p>
   <p>{ts}It does not limit the conversion: the ALTER statements are small, and existing text keeps the same bytes, because every character stored in utf8 has the same encoding in utf8mb4. It is shown to help troubleshoot imports or large values that fail with a "packet too large" error.{/ts}</p>
 {/htxt}
+
+{htxt id="database_default_logging"}
+  <p>{ts}The default character set and collation of the database the log tables are in. CiviCRM creates each log table from the definition of the table it logs, so log tables follow their tables rather than this default. Other tables created there without naming a character set inherit it.{/ts}</p>
+  <p>{ts}This tool does not change it. A database administrator can change it with the statement below, which only affects tables created afterwards.{/ts}</p>
+  <pre>ALTER DATABASE `{$params.database|escape}` CHARACTER SET utf8mb4 COLLATE {$params.collation|escape};</pre>
+{/htxt}
+
+{htxt id="database_default_cms"}
+  <p>{ts 1=$params.label|escape}The default character set and collation of the database the %1 tables are in. Tables created without naming a character set inherit it. %1 itself names one for the tables it creates, but some plugins and modules do not.{/ts}</p>
+  <p>{ts}This tool does not change it. A database administrator can change it with the statement below, which only affects tables created afterwards.{/ts}</p>
+  <pre>ALTER DATABASE `{$params.database|escape}` CHARACTER SET utf8mb4 COLLATE {$params.collation|escape};</pre>
+{/htxt}
+
+{htxt id="cms_connection"}
+  <p>{ts 1=$params.label|escape}The character set (and collation, when configured) %1 connects to the database with. Text %1 saves is sent in this character set, so with utf8 it cannot save emoji and other 4-byte characters, even to tables already converted to utf8mb4.{/ts}</p>
+  {if $params.setting}
+    <p>{ts 1=$params.setting|escape}To change it, convert the tables first, then %1.{/ts}</p>
+  {/if}
+  <p>{ts}CiviCRM uses its own connection, with SET NAMES utf8mb4, so this does not affect what CiviCRM can save.{/ts}</p>
+{/htxt}
+
+{htxt id="cms_target_collation"}
+  <p>{ts 1=$params.label|escape}The collation %1 tables convert to, set by the setting "Target collation: CMS tables". By default it is the collation %1 creates its tables with, so tables it and its plugins or modules create later match the converted ones.{/ts}</p>
+  <p>{ts}It may differ from the CiviCRM target collation. If your own queries compare text columns of CMS and CiviCRM tables, use the same collation for both ("Same as the CiviCRM target collation"), or such comparisons fail with an "Illegal mix of collations" error. Then also configure the CMS to create its tables with that collation (for WordPress, DB_COLLATE in wp-config.php), or tables its plugins create later will differ again.{/ts}</p>
+  <p>{ts}Log tables always use the CiviCRM target collation, because CiviCRM creates each log table as a copy of the table it logs.{/ts}</p>
+  <p>{ts}Columns on a binary (_bin) collation always become utf8mb4_bin.{/ts}</p>
+{/htxt}

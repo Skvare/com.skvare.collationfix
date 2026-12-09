@@ -11,6 +11,16 @@ class CRM_Collationfix_Page_Log extends CRM_Core_Page {
     CRM_Utils_System::setTitle(E::ts('Collation Fix - Conversion Log'));
 
     $rows = [];
+    // The group each table belongs to now; the log keeps only its name.
+    $sources = [];
+    $labels = [];
+    try {
+      $analyzer = new CRM_Collationfix_Analyzer();
+      $labels = array_column($analyzer->getSources(), 'label', 'name');
+    }
+    catch (Exception $e) {
+      $analyzer = NULL;
+    }
     $dao = CRM_Core_DAO::executeQuery("
       SELECT l.*, c.display_name
       FROM civicrm_collationfix_log l
@@ -19,9 +29,13 @@ class CRM_Collationfix_Page_Log extends CRM_Core_Page {
       LIMIT 500
     ");
     while ($dao->fetch()) {
+      if ($analyzer && !array_key_exists($dao->table_name, $sources)) {
+        $sources[$dao->table_name] = $analyzer->getSourceOfKey($dao->table_name);
+      }
       $rows[] = [
         'id' => $dao->id,
         'table_name' => $dao->table_name,
+        'source' => $labels[$sources[$dao->table_name] ?? ''] ?? '',
         'statement' => $dao->statement,
         'collation_before' => $dao->collation_before,
         'collation_after' => $dao->collation_after,

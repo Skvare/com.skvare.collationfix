@@ -11,6 +11,7 @@
         <tr>
           <th>{ts}Date{/ts}</th>
           <th>{ts}Table{/ts}</th>
+          <th>{ts}Group{/ts}</th>
           <th>{ts}Before{/ts}</th>
           <th>{ts}After{/ts}</th>
           <th>{ts}Duration{/ts}</th>
@@ -24,6 +25,7 @@
           <tr class="{cycle values='odd-row,even-row'}">
             <td>{$row.created_date|crmDate}</td>
             <td><code>{$row.table_name|escape}</code></td>
+            <td>{$row.source|escape}</td>
             <td>{$row.collation_before|escape}</td>
             <td>{$row.collation_after|escape}</td>
             <td>{$row.duration_ms|escape} ms</td>
@@ -47,7 +49,7 @@
           </tr>
           {if $row.statement or $row.error_message}
             <tr id="collationfix-log-{$row.id|escape}" style="display:none;">
-              <td colspan="8">
+              <td colspan="9">
                 {if $row.error_message}
                   <div class="messages warning no-popup"><p>{$row.error_message|escape}</p></div>
                 {/if}

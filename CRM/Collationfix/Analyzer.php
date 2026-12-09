@@ -22,6 +22,27 @@ class CRM_Collationfix_Analyzer {
   const CIVICRM_TABLE_PREFIX = 'civicrm\\_';
   const LOG_TABLE_PREFIX = 'log\\_';
   const TARGET_COLLATION_SETTING = 'collationfix_target_collation';
+  const CMS_TARGET_COLLATION_SETTING = 'collationfix_cms_target_collation';
+
+  /**
+   * Value of the CMS target collation setting that follows the collation
+   * the CMS creates its tables with.
+   */
+  const CMS_COLLATION_AUTO = 'auto';
+
+  /**
+   * Value of the CMS target collation setting that follows the target
+   * collation of CiviCRM, for one collation everywhere.
+   */
+  const CMS_COLLATION_CIVICRM = 'civicrm';
+
+  /**
+   * Table groups, each shown on its own tab: CiviCRM tables, detailed-logging
+   * tables, and the CMS's own tables.
+   */
+  const SOURCE_CIVICRM = 'civicrm';
+  const SOURCE_LOGGING = 'logging';
+  const SOURCE_CMS = 'cms';
 
   /**
    * Engines of detailed-logging tables that are converted. ARCHIVE was the
@@ -40,11 +61,52 @@ class CRM_Collationfix_Analyzer {
   protected $database;
 
   /**
-   * Collation that non-binary utf8 columns and table defaults convert to.
+   * Collations that non-binary utf8 columns and table defaults convert to:
+   * one for CiviCRM and its log tables, one for the CMS tables.
    *
-   * @var string
+   * @var array
+   *   self::SOURCE_CIVICRM and self::SOURCE_CMS => collation.
    */
-  protected $targetCollation;
+  protected $targetCollations = [];
+
+  /**
+   * Where each target collation comes from: 'setting' (its setting),
+   * 'pinned' (passed in for a run), and for the CMS also 'cms' (follows the
+   * CMS), 'same' (follows CiviCRM, as the setting asks) or 'civicrm'
+   * (follows CiviCRM, the CMS collation being unknown).
+   *
+   * @var array
+   */
+  protected $targetOrigins = [];
+
+  /**
+   * The CMS, see getCms().
+   *
+   * @var array|null
+   */
+  protected $cms;
+
+  /**
+   * Tables and views of each database read so far, see getInventory().
+   *
+   * @var array
+   */
+  protected $inventory = [];
+
+  /**
+   * Problems reading the CMS database, keyed to avoid repeats.
+   *
+   * @var array
+   */
+  protected $cmsErrors = [];
+
+  /**
+   * Non-binary utf8mb4 collations the server supports, see
+   * getTargetCollationOptions().
+   *
+   * @var array|null
+   */
+  protected static $collationOptions;
 
   /**
    * @var string|null
@@ -76,23 +138,34 @@ class CRM_Collationfix_Analyzer {
   protected $loggingErrors = [];
 
   /**
-   * @param string|null $targetCollation
-   *   Collation to convert to; defaults to the target collation setting. A
-   *   queued run passes the collation that was confirmed, so a setting change
-   *   mid-run cannot give its tables different collations.
+   * @param string|array|null $targetCollation
+   *   Collations to convert to, as getTargetCollations() returns them; a
+   *   string is the collation of CiviCRM and its log tables (runs queued by
+   *   version 1.0). Groups left out follow their setting. A queued run passes
+   *   the collations that were confirmed, so a setting change mid-run cannot
+   *   give its tables different collations.
    *
    * @throws CRM_Core_Exception
    */
   public function __construct($targetCollation = NULL) {
     $this->database = CRM_Core_DAO::getDatabaseName();
-    if ($targetCollation === NULL) {
-      $this->targetCollation = self::resolveTargetCollation();
-    }
-    elseif (self::validateTargetCollation($targetCollation)) {
-      $this->targetCollation = $targetCollation;
-    }
-    else {
-      throw new CRM_Core_Exception("Unsupported target collation: {$targetCollation}");
+    $pinned = is_array($targetCollation) ? $targetCollation : [self::SOURCE_CIVICRM => $targetCollation];
+    // CiviCRM first: the CMS falls back to it.
+    foreach ([self::SOURCE_CIVICRM, self::SOURCE_CMS] as $group) {
+      $collation = $pinned[$group] ?? NULL;
+      if ($collation === NULL) {
+        $this->targetOrigins[$group] = 'setting';
+        $this->targetCollations[$group] = $group === self::SOURCE_CMS
+          ? $this->resolveCmsTargetCollation()
+          : self::resolveTargetCollation();
+      }
+      elseif (self::validateTargetCollation($collation)) {
+        $this->targetOrigins[$group] = 'pinned';
+        $this->targetCollations[$group] = $collation;
+      }
+      else {
+        throw new CRM_Core_Exception("Unsupported target collation: {$collation}");
+      }
     }
   }
 
@@ -106,10 +179,35 @@ class CRM_Collationfix_Analyzer {
   }
 
   /**
+   * Collation a group's tables convert to. Log tables follow CiviCRM's.
+   *
+   * @param string $source
+   *
    * @return string
    */
-  public function getTargetCollation() {
-    return $this->targetCollation;
+  public function getTargetCollation($source = self::SOURCE_CIVICRM) {
+    return $this->targetCollations[$source === self::SOURCE_CMS ? self::SOURCE_CMS : self::SOURCE_CIVICRM];
+  }
+
+  /**
+   * Target collations of every group, to pin them for a run, see
+   * __construct().
+   *
+   * @return array
+   */
+  public function getTargetCollations() {
+    return $this->targetCollations;
+  }
+
+  /**
+   * Where a group's target collation comes from, see $targetOrigins.
+   *
+   * @param string $source
+   *
+   * @return string
+   */
+  public function getTargetCollationOrigin($source = self::SOURCE_CIVICRM) {
+    return $this->targetOrigins[$source === self::SOURCE_CMS ? self::SOURCE_CMS : self::SOURCE_CIVICRM];
   }
 
   /**
@@ -125,6 +223,79 @@ class CRM_Collationfix_Analyzer {
   }
 
   /**
+   * Read the CMS target collation setting: a collation the server supports,
+   * or CiviCRM's target collation for one collation everywhere. Otherwise
+   * CMS tables follow the collation the CMS creates its tables with, so
+   * tables it creates later match; when that is unknown, they follow
+   * CiviCRM's.
+   *
+   * @return string
+   */
+  protected function resolveCmsTargetCollation() {
+    $collation = (string) Civi::settings()->get(self::CMS_TARGET_COLLATION_SETTING);
+    if (isset(self::getTargetCollationOptions()[$collation])) {
+      return $collation;
+    }
+    if ($collation === self::CMS_COLLATION_CIVICRM) {
+      $this->targetOrigins[self::SOURCE_CMS] = 'same';
+      return $this->targetCollations[self::SOURCE_CIVICRM];
+    }
+    $detected = $this->getCmsCollation();
+    $this->targetOrigins[self::SOURCE_CMS] = $detected !== NULL ? 'cms' : 'civicrm';
+    return $detected ?? $this->targetCollations[self::SOURCE_CIVICRM];
+  }
+
+  /**
+   * The collation the CMS creates its tables with, when the server supports
+   * it.
+   *
+   * @return string|null
+   */
+  public function getCmsCollation() {
+    $options = self::getTargetCollationOptions();
+    foreach ($this->getCms()['collations'] as $collation) {
+      if (isset($options[$collation])) {
+        return $collation;
+      }
+    }
+    return NULL;
+  }
+
+  /**
+   * Options for the CMS target collation setting: follow the CMS, follow
+   * CiviCRM, or any collation of the target collation setting.
+   *
+   * @return array
+   */
+  public static function getCmsTargetCollationOptions() {
+    $auto = E::ts('Same as the CMS creates its tables with');
+    $civicrm = E::ts('Same as the CiviCRM target collation');
+    try {
+      $analyzer = new self();
+      $detected = $analyzer->getCmsCollation();
+      if ($detected !== NULL) {
+        $auto = E::ts('Same as %1 creates its tables with (%2)', [1 => $analyzer->getCms()['label'], 2 => $detected]);
+      }
+      $civicrm = E::ts('Same as the CiviCRM target collation (%1)', [1 => $analyzer->getTargetCollation()]);
+    }
+    catch (Exception $e) {
+      // Keep the generic labels.
+    }
+    return [self::CMS_COLLATION_AUTO => $auto, self::CMS_COLLATION_CIVICRM => $civicrm] + self::getTargetCollationOptions();
+  }
+
+  /**
+   * Setting validate_callback for the CMS target collation.
+   *
+   * @param mixed $value
+   *
+   * @return bool
+   */
+  public static function validateCmsTargetCollation(&$value) {
+    return in_array($value, [self::CMS_COLLATION_AUTO, self::CMS_COLLATION_CIVICRM], TRUE) || self::validateTargetCollation($value);
+  }
+
+  /**
    * Options for the target collation setting: every non-binary utf8mb4
    * collation the server supports. Binary collations are excluded because
    * _bin columns always map to utf8mb4_bin, and a binary table default would
@@ -133,15 +304,18 @@ class CRM_Collationfix_Analyzer {
    * @return array
    */
   public static function getTargetCollationOptions() {
-    $options = [];
-    $dao = CRM_Core_DAO::executeQuery("SHOW COLLATION WHERE Charset = 'utf8mb4'");
-    while ($dao->fetch()) {
-      if (substr($dao->Collation, -4) !== '_bin') {
-        $options[$dao->Collation] = $dao->Collation;
+    if (self::$collationOptions === NULL) {
+      $options = [];
+      $dao = CRM_Core_DAO::executeQuery("SHOW COLLATION WHERE Charset = 'utf8mb4'");
+      while ($dao->fetch()) {
+        if (substr($dao->Collation, -4) !== '_bin') {
+          $options[$dao->Collation] = $dao->Collation;
+        }
       }
+      ksort($options);
+      self::$collationOptions = $options;
     }
-    ksort($options);
-    return $options;
+    return self::$collationOptions;
   }
 
   /**
@@ -260,6 +434,202 @@ class CRM_Collationfix_Analyzer {
   }
 
   /**
+   * The CMS and where its tables are, as CRM_Collationfix_Cms::detect()
+   * returns it, plus:
+   *   - available: whether its tables are listed and can be converted
+   *   - notice: why they are not, when they are not
+   *   - shared: whether they are in the CiviCRM database
+   *
+   * Like CiviCRM core's Views integration, the CMS database is reached
+   * through the CiviCRM connection.
+   *
+   * @return array
+   */
+  public function getCms() {
+    if ($this->cms === NULL) {
+      $cms = CRM_Collationfix_Cms::detect() + ['available' => FALSE, 'notice' => '', 'shared' => FALSE];
+      if ($cms['label'] !== '') {
+        if ((string) $cms['database'] === '') {
+          $cms['database'] = NULL;
+          $cms['notice'] = E::ts('Cannot tell which database the %1 tables are in, so they are not listed.', [1 => $cms['label']]);
+        }
+        else {
+          $cms['shared'] = $cms['database'] === $this->database;
+          // A database of its own holds only CMS tables, whatever the prefix.
+          if ($cms['prefix'] === NULL && !$cms['shared']) {
+            $cms['prefix'] = '';
+          }
+          if ($cms['prefix'] === NULL) {
+            $cms['notice'] = E::ts('Cannot read the %1 table prefix, because %1 is not loaded (for example on the command line without the CMS), so its tables are not listed.', [1 => $cms['label']]);
+          }
+          $cms['available'] = $cms['prefix'] !== NULL;
+        }
+      }
+      $this->cms = $cms;
+    }
+    return $this->cms;
+  }
+
+  /**
+   * Problems met while reading the CMS database.
+   *
+   * @return array
+   */
+  public function getCmsErrors() {
+    return array_values($this->cmsErrors);
+  }
+
+  /**
+   * What to know about the CMS before converting its tables.
+   *
+   * @return array
+   *   ['warnings' => [...], 'notices' => [...]].
+   */
+  public function getCmsMessages() {
+    $messages = ['warnings' => [], 'notices' => []];
+    $cms = $this->getCms();
+    if (!$cms['available']) {
+      return $messages;
+    }
+    $charset = $cms['connection_charset'];
+    if ($charset !== NULL && $charset !== '' && $charset !== self::NEW_CHARSET) {
+      $messages['warnings'][] = $cms['charset_setting'] !== ''
+        ? E::ts('%1 connects to the database with the %2 character set, so it cannot save 4-byte characters such as emoji, even to tables converted to utf8mb4. Once its tables are converted, %3.', [1 => $cms['label'], 2 => $charset, 3 => $cms['charset_setting']])
+        : E::ts('%1 connects to the database with the %2 character set, so it cannot save 4-byte characters such as emoji, even to tables converted to utf8mb4.', [1 => $cms['label'], 2 => $charset]);
+    }
+    $civicrm = $this->getTargetCollation(self::SOURCE_CIVICRM);
+    $target = $this->getTargetCollation(self::SOURCE_CMS);
+    if ($target !== $civicrm) {
+      $messages['notices'][] = E::ts('%1 tables convert to %2, CiviCRM tables to %3. SQL that compares text columns of the two, in a join, WHERE, IN or UNION, fails with "Illegal mix of collations" unless one side has a COLLATE clause; joins on IDs are not affected. For one collation everywhere, set "Target collation: CMS tables" to "Same as the CiviCRM target collation".', [1 => $cms['label'], 2 => $target, 3 => $civicrm]);
+    }
+    if ($cms['prefix'] === '' && $cms['shared']) {
+      $messages['notices'][] = E::ts('%1 uses no table prefix and shares the CiviCRM database, so every table that is not a CiviCRM or log table is listed here, including tables of CiviCRM extensions that use another prefix.', [1 => $cms['label']]);
+    }
+    return $messages;
+  }
+
+  /**
+   * The table groups, each shown on its own tab, in display order: CiviCRM,
+   * its detailed-logging tables and, when CiviCRM runs on a CMS, the CMS
+   * tables.
+   *
+   * @return array
+   *   Group name (self::SOURCE_*) => [
+   *     name, label,
+   *     database: NULL when unknown,
+   *     separate: whether it is a database other than CiviCRM's,
+   *     pattern: which tables are in the group, for display,
+   *     available: whether its tables are listed and can be converted,
+   *     notice: why not, when they are not,
+   *     target_collation, target_origin (see getTargetCollationOrigin()),
+   *   ].
+   */
+  public function getSources() {
+    $sources = [
+      self::SOURCE_CIVICRM => [
+        'label' => E::ts('CiviCRM'),
+        'database' => $this->database,
+        'pattern' => 'civicrm_*',
+        'available' => TRUE,
+        'notice' => '',
+      ],
+      self::SOURCE_LOGGING => [
+        'label' => E::ts('CiviCRM logging'),
+        'database' => $this->getLoggingDatabaseName(),
+        'pattern' => 'log_*',
+        'available' => $this->isLoggingEnabled(),
+        'notice' => $this->isLoggingEnabled() ? '' : E::ts('Detailed logging is disabled, so log tables are not listed or converted.'),
+      ],
+    ];
+    $cms = $this->getCms();
+    if ($cms['label'] !== '') {
+      $pattern = '';
+      if ($cms['prefix'] === '') {
+        $pattern = E::ts('every table that is not a CiviCRM or log table');
+      }
+      elseif ($cms['prefix'] !== NULL) {
+        $pattern = $cms['prefix'] . '*';
+      }
+      $sources[self::SOURCE_CMS] = [
+        'label' => $cms['label'],
+        'database' => $cms['database'],
+        'pattern' => $pattern,
+        'available' => $cms['available'],
+        'notice' => $cms['notice'],
+      ];
+    }
+    foreach ($sources as $name => &$source) {
+      $source['name'] = $name;
+      $source['separate'] = $source['database'] !== NULL && $source['database'] !== $this->database;
+      $source['target_collation'] = $this->getTargetCollation($name);
+      $source['target_origin'] = $this->getTargetCollationOrigin($name);
+    }
+    return $sources;
+  }
+
+  /**
+   * The group a table belongs to, whether or not this tool converts it (for
+   * example a MyISAM CiviCRM table, or a log table while logging is
+   * disabled).
+   *
+   * @param string $schema
+   * @param string $name
+   *
+   * @return string|null
+   *   A self::SOURCE_* constant, or NULL for a table in no group.
+   */
+  public function classifyTable($schema, $name) {
+    if ($schema === $this->database && self::startsWith($name, 'civicrm_')) {
+      return self::SOURCE_CIVICRM;
+    }
+    // Every log table is named log_*; read the logging schema only for those.
+    if (self::startsWith($name, 'log_') && $schema === $this->getLoggingDatabaseName() && isset($this->getLogTableNames()[$name])) {
+      return self::SOURCE_LOGGING;
+    }
+    $cms = $this->getCms();
+    if ($cms['available'] && $schema === $cms['database'] && self::startsWith($name, $cms['prefix'])
+      // Log tables CiviCRM no longer writes to (see getUncoveredTables())
+      // are not the CMS's, even when the CMS has no prefix.
+      && !self::startsWith($name, 'log_civicrm_')) {
+      return self::SOURCE_CMS;
+    }
+    return NULL;
+  }
+
+  /**
+   * The group of a table key, see classifyTable().
+   *
+   * @param string $key
+   *
+   * @return string|null
+   */
+  public function getSourceOfKey($key) {
+    [$schema, $name] = $this->splitTableKey($key);
+    return $this->classifyTable($schema, $name);
+  }
+
+  /**
+   * @param string $text
+   * @param string $prefix
+   *
+   * @return bool
+   */
+  protected static function startsWith($text, $prefix) {
+    return strncmp((string) $text, (string) $prefix, strlen((string) $prefix)) === 0;
+  }
+
+  /**
+   * LIKE pattern for table names starting with a prefix.
+   *
+   * @param string $prefix
+   *
+   * @return string
+   */
+  protected static function likePrefix($prefix) {
+    return addcslashes((string) $prefix, '\\%_') . '%';
+  }
+
+  /**
    * Log tables in the logging database, as CRM_Logging_Schema lists them:
    * log_civicrm_* plus the log tables of tables added through
    * hook_civicrm_alterLogTables.
@@ -276,8 +646,8 @@ class CRM_Collationfix_Analyzer {
 
   /**
    * Name a table goes by in the analysis, queue, API and audit log: its own
-   * name in the CiviCRM database, "database.table" in a separate logging
-   * database.
+   * name in the CiviCRM database, "database.table" in a separate logging or
+   * CMS database.
    *
    * @param string $schema
    * @param string $name
@@ -295,11 +665,31 @@ class CRM_Collationfix_Analyzer {
    *   [database, table name].
    */
   protected function splitTableKey($key) {
-    $loggingDb = $this->getLoggingDatabaseName();
-    if ($loggingDb !== $this->database && strpos($key, $loggingDb . '.') === 0) {
-      return [$loggingDb, substr($key, strlen($loggingDb) + 1)];
+    foreach ($this->getOtherDatabases() as $schema) {
+      if (strpos($key, $schema . '.') === 0) {
+        return [$schema, substr($key, strlen($schema) + 1)];
+      }
     }
     return [$this->database, $key];
+  }
+
+  /**
+   * Databases other than CiviCRM's that hold a group's tables, longest name
+   * first, so a table key matches the most specific one.
+   *
+   * @return array
+   */
+  protected function getOtherDatabases() {
+    $schemas = [$this->getLoggingDatabaseName()];
+    $cms = $this->getCms();
+    if ($cms['available']) {
+      $schemas[] = $cms['database'];
+    }
+    $schemas = array_values(array_unique(array_diff($schemas, [$this->database])));
+    usort($schemas, function ($a, $b) {
+      return strlen($b) - strlen($a);
+    });
+    return $schemas;
   }
 
   /**
@@ -358,13 +748,17 @@ class CRM_Collationfix_Analyzer {
    * @return array
    */
   public function orderForConversion(array $keys) {
-    $logs = array_filter($keys, [$this, 'isLogTable']);
-    return array_values(array_merge($logs, array_diff($keys, $logs)));
+    // Then CiviCRM tables before CMS tables, so a run follows the tabs.
+    $groups = [[], [], []];
+    foreach (array_values($keys) as $key) {
+      $groups[$this->isLogTable($key) ? 0 : ($this->getSourceOfKey($key) === self::SOURCE_CMS ? 2 : 1)][] = $key;
+    }
+    return array_merge(...$groups);
   }
 
   /**
-   * Analyze all InnoDB tables in the CiviCRM database, and the log tables
-   * when detailed logging is enabled.
+   * Analyze all InnoDB tables in the CiviCRM database, the log tables when
+   * detailed logging is enabled, and the CMS tables.
    *
    * @param array|null $onlyTables
    *   Optional list of table keys to restrict analysis to. The result keeps
@@ -373,6 +767,7 @@ class CRM_Collationfix_Analyzer {
    * @return array
    *   Keyed by table key (see getTableKey()). Each item contains:
    *   - table, engine, current_collation, target_collation
+   *   - source: the table's group, a self::SOURCE_* constant
    *   - database, is_log, base_table: the table's database, whether it is a
    *     log table, and for a log table the table it logs
    *   - status: blocked; legacy (utf8/utf8mb3 to convert); collation (only
@@ -485,6 +880,8 @@ class CRM_Collationfix_Analyzer {
       $meta = $tables[$table];
     }
     $isLog = !empty($meta['Is_log']);
+    $source = $meta['Source'] ?? ($isLog ? self::SOURCE_LOGGING : self::SOURCE_CIVICRM);
+    $target = $this->getTargetCollation($source);
 
     $item = [
       'table' => $table,
@@ -495,7 +892,8 @@ class CRM_Collationfix_Analyzer {
       'base_table' => $isLog ? substr($meta['Name'], 4) : '',
       'engine' => $meta['Engine'],
       'current_collation' => $meta['Collation'],
-      'target_collation' => $this->targetCollation,
+      'source' => $source,
+      'target_collation' => $target,
       'columns' => [],
       'skipped_columns' => [],
       'warnings' => [],
@@ -547,7 +945,7 @@ class CRM_Collationfix_Analyzer {
       $extra = (string) $dao->Extra;
 
       // No collation (numeric/blob/etc.) or already at a target collation.
-      if (!$collation || $collation === $this->targetCollation || $collation === self::NEW_BINARY_COLLATION) {
+      if (!$collation || $collation === $target || $collation === self::NEW_BINARY_COLLATION) {
         continue;
       }
 
@@ -562,7 +960,7 @@ class CRM_Collationfix_Analyzer {
       // Preserve binary collations as binary.
       $columnCollation = (strpos($collation, '_bin') !== FALSE)
         ? self::NEW_BINARY_COLLATION
-        : $this->targetCollation;
+        : $target;
 
       $null = ($dao->Null === 'YES') ? 'NULL' : 'NOT NULL';
       $comment = CRM_Core_DAO::escapeString((string) $dao->Comment);
@@ -636,7 +1034,7 @@ class CRM_Collationfix_Analyzer {
     $tableIsUtf8 = $this->isUtf8Collation($meta['Collation']);
     $tableCollation = (strpos((string) $meta['Collation'], '_bin') !== FALSE)
       ? self::NEW_BINARY_COLLATION
-      : $this->targetCollation;
+      : $target;
     $item['target_collation'] = $tableIsUtf8 ? $tableCollation : $meta['Collation'];
     if (!$tableIsUtf8) {
       array_unshift($item['other_charsets'], E::ts('table default (%1)', [1 => $meta['Collation']]));
@@ -870,11 +1268,13 @@ class CRM_Collationfix_Analyzer {
 
   /**
    * Get the tables this tool converts, keyed by table key: InnoDB civicrm_*
-   * tables in the CiviCRM database and, while detailed logging is enabled,
-   * InnoDB and ARCHIVE log tables in the logging database.
+   * tables in the CiviCRM database; while detailed logging is enabled,
+   * InnoDB and ARCHIVE log tables in the logging database; and InnoDB CMS
+   * tables.
    *
    * @return array
-   *   Table key => [Schema, Name, Is_log, Engine, Collation, Row_format].
+   *   Table key => [Schema, Name, Source, Is_log, Engine, Collation,
+   *   Row_format].
    */
   public function getTables() {
     $tables = [];
@@ -883,9 +1283,9 @@ class CRM_Collationfix_Analyzer {
     // columns follow its base table, so converting the table converts them.
     $dao = CRM_Core_DAO::executeQuery("SHOW TABLE STATUS WHERE Name LIKE '" . self::CIVICRM_TABLE_PREFIX . "%' AND Engine = 'InnoDB'");
     while ($dao->fetch()) {
-      $tables[$dao->Name] = self::tableMeta($dao, $this->database, FALSE);
+      $tables[$dao->Name] = self::tableMeta($dao, $this->database, self::SOURCE_CIVICRM);
     }
-    return $tables + $this->getLogTables();
+    return $tables + $this->getLogTables() + $this->getCmsTables();
   }
 
   /**
@@ -910,7 +1310,7 @@ class CRM_Collationfix_Analyzer {
         WHERE Name LIKE '" . self::LOG_TABLE_PREFIX . "%' AND Engine IN ('" . implode("', '", self::LOG_TABLE_ENGINES) . "')", [], TRUE, NULL, FALSE, FALSE);
       while ($dao->fetch()) {
         if (isset($names[$dao->Name])) {
-          $tables[$this->getTableKey($schema, $dao->Name)] = self::tableMeta($dao, $schema, TRUE);
+          $tables[$this->getTableKey($schema, $dao->Name)] = self::tableMeta($dao, $schema, self::SOURCE_LOGGING);
         }
       }
     }
@@ -924,18 +1324,56 @@ class CRM_Collationfix_Analyzer {
   }
 
   /**
-   * @param object $dao
-   *   A SHOW TABLE STATUS row.
-   * @param string $schema
-   * @param bool $isLog
+   * InnoDB CMS tables to convert, keyed by table key. Empty when CiviCRM
+   * runs on no CMS, or its tables cannot be found (see getCms()). A CMS
+   * database that cannot be read is reported through getCmsErrors() rather
+   * than failing the whole analysis.
    *
    * @return array
    */
-  protected static function tableMeta($dao, $schema, $isLog) {
+  protected function getCmsTables() {
+    $tables = [];
+    $cms = $this->getCms();
+    if (!$cms['available']) {
+      return $tables;
+    }
+    $schema = $cms['database'];
+    try {
+      $dao = CRM_Core_DAO::executeQuery("SHOW TABLE STATUS FROM `" . str_replace('`', '``', $schema) . "`
+        WHERE Name LIKE %1 AND Engine = 'InnoDB'", [1 => [self::likePrefix($cms['prefix']), 'String']], TRUE, NULL, FALSE, FALSE);
+      while ($dao->fetch()) {
+        // With no prefix, or one shared with CiviCRM's database, leave out
+        // the tables of the other groups.
+        if ($this->classifyTable($schema, $dao->Name) === self::SOURCE_CMS) {
+          $tables[$this->getTableKey($schema, $dao->Name)] = self::tableMeta($dao, $schema, self::SOURCE_CMS);
+        }
+      }
+    }
+    catch (Exception $e) {
+      $this->cmsErrors[$e->getMessage()] = E::ts('Cannot read the %1 tables in the database %2, so they are not listed: %3', [
+        1 => $cms['label'],
+        2 => $schema,
+        3 => $e->getMessage(),
+      ]);
+    }
+    return $tables;
+  }
+
+  /**
+   * @param object $dao
+   *   A SHOW TABLE STATUS row.
+   * @param string $schema
+   * @param string $source
+   *   The table's group, a self::SOURCE_* constant.
+   *
+   * @return array
+   */
+  protected static function tableMeta($dao, $schema, $source) {
     return [
       'Schema' => $schema,
       'Name' => $dao->Name,
-      'Is_log' => $isLog,
+      'Source' => $source,
+      'Is_log' => $source === self::SOURCE_LOGGING,
       'Engine' => $dao->Engine,
       'Collation' => $dao->Collation,
       'Row_format' => $dao->Row_format,
@@ -943,19 +1381,21 @@ class CRM_Collationfix_Analyzer {
   }
 
   /**
-   * CiviCRM tables outside this tool's scope that still use utf8/utf8mb3:
-   * non-InnoDB civicrm_* tables; log tables while detailed logging is
-   * disabled, or on an engine other than InnoDB/ARCHIVE; and log_civicrm_*
-   * tables left in the CiviCRM database when logging uses another one.
+   * Tables of the groups outside this tool's scope that still use
+   * utf8/utf8mb3: non-InnoDB civicrm_* tables; log tables while detailed
+   * logging is disabled, or on an engine other than InnoDB/ARCHIVE;
+   * log_civicrm_* tables left in the CiviCRM database when logging uses
+   * another one; and non-InnoDB CMS tables.
    *
    * @return array
-   *   Table key => ['engine' => ..., 'collation' => ..., 'reason' => ...].
+   *   Table key => ['engine' => ..., 'collation' => ..., 'source' => ...,
+   *   'reason' => ...].
    */
   public function getUncoveredTables() {
     $tables = [];
     foreach ($this->findLegacyTables($this->database, self::CIVICRM_TABLE_PREFIX . '%') as $name => $info) {
       if ($info['engine'] !== 'InnoDB') {
-        $tables[$name] = $info + ['reason' => E::ts('%1 engine; only InnoDB tables are converted.', [1 => $info['engine']])];
+        $tables[$name] = $info + ['source' => self::SOURCE_CIVICRM, 'reason' => E::ts('%1 engine; only InnoDB tables are converted.', [1 => $info['engine']])];
       }
     }
 
@@ -974,12 +1414,24 @@ class CRM_Collationfix_Analyzer {
       else {
         continue;
       }
-      $tables[$this->getTableKey($loggingDb, $name)] = $info + ['reason' => $reason];
+      $tables[$this->getTableKey($loggingDb, $name)] = $info + ['source' => self::SOURCE_LOGGING, 'reason' => $reason];
     }
 
     if ($loggingDb !== $this->database) {
       foreach ($this->findLegacyTables($this->database, self::LOG_TABLE_PREFIX . self::CIVICRM_TABLE_PREFIX . '%') as $name => $info) {
-        $tables[$name] = $info + ['reason' => E::ts('Not in the logging database (%1), so CiviCRM does not write to it. It is not converted.', [1 => $loggingDb])];
+        $tables[$name] = $info + ['source' => self::SOURCE_LOGGING, 'reason' => E::ts('Not in the logging database (%1), so CiviCRM does not write to it. It is not converted.', [1 => $loggingDb])];
+      }
+    }
+
+    $cms = $this->getCms();
+    if ($cms['available']) {
+      foreach ($this->findLegacyTables($cms['database'], self::likePrefix($cms['prefix'])) as $name => $info) {
+        if ($info['engine'] !== 'InnoDB' && $this->classifyTable($cms['database'], $name) === self::SOURCE_CMS) {
+          $tables[$this->getTableKey($cms['database'], $name)] = $info + [
+            'source' => self::SOURCE_CMS,
+            'reason' => E::ts('%1 engine; only InnoDB tables are converted. Move it to InnoDB first, if %2 and the plugin or module that owns it support that.', [1 => $info['engine'], 2 => $cms['label']]),
+          ];
+        }
       }
     }
     return $tables;
@@ -1028,7 +1480,7 @@ class CRM_Collationfix_Analyzer {
    */
   protected function getTableSizes() {
     $sizes = [];
-    foreach ($this->getSchemaPatterns() as [$schema, $nameLike]) {
+    foreach ($this->getSchemaPatterns() as [$schema, $nameLike, $source]) {
       $dao = CRM_Core_DAO::executeQuery("
         SELECT TABLE_NAME, (DATA_LENGTH + INDEX_LENGTH) AS size_bytes, TABLE_ROWS
         FROM information_schema.TABLES
@@ -1036,6 +1488,9 @@ class CRM_Collationfix_Analyzer {
           AND TABLE_NAME LIKE %2
       ", [1 => [$schema, 'String'], 2 => [$nameLike, 'String']]);
       while ($dao->fetch()) {
+        if ($this->classifyTable($schema, $dao->TABLE_NAME) !== $source) {
+          continue;
+        }
         $sizes[$this->getTableKey($schema, $dao->TABLE_NAME)] = [
           'size' => (int) $dao->size_bytes,
           'rows' => (int) $dao->TABLE_ROWS,
@@ -1046,14 +1501,21 @@ class CRM_Collationfix_Analyzer {
   }
 
   /**
-   * Where the converted tables are: [database, table name LIKE pattern].
+   * Where the converted tables are: [database, table name LIKE pattern,
+   * group]. A pattern can match tables of another group (a CMS without a
+   * table prefix matches every table), so callers keep only the rows that
+   * classifyTable() puts in the group.
    *
    * @return array
    */
   protected function getSchemaPatterns() {
-    $patterns = [[$this->database, self::CIVICRM_TABLE_PREFIX . '%']];
+    $patterns = [[$this->database, self::CIVICRM_TABLE_PREFIX . '%', self::SOURCE_CIVICRM]];
     if ($this->isLoggingEnabled()) {
-      $patterns[] = [$this->getLoggingDatabaseName(), self::LOG_TABLE_PREFIX . '%'];
+      $patterns[] = [$this->getLoggingDatabaseName(), self::LOG_TABLE_PREFIX . '%', self::SOURCE_LOGGING];
+    }
+    $cms = $this->getCms();
+    if ($cms['available']) {
+      $patterns[] = [$cms['database'], self::likePrefix($cms['prefix']), self::SOURCE_CMS];
     }
     return $patterns;
   }
@@ -1070,7 +1532,7 @@ class CRM_Collationfix_Analyzer {
    */
   protected function addIndexWarnings(&$result) {
     $indexes = [];
-    foreach ($this->getSchemaPatterns() as [$schema, $nameLike]) {
+    foreach ($this->getSchemaPatterns() as [$schema, $nameLike, $source]) {
       $dao = CRM_Core_DAO::executeQuery("
         SELECT s.TABLE_NAME AS table_name, s.INDEX_NAME AS index_name,
           s.COLUMN_NAME AS column_name, s.SUB_PART AS sub_part,
@@ -1091,7 +1553,7 @@ class CRM_Collationfix_Analyzer {
       ", [1 => [$schema, 'String'], 2 => [$nameLike, 'String']]);
       while ($dao->fetch()) {
         $key = $this->getTableKey($schema, $dao->table_name);
-        if (empty($result[$key]['needs_change'])) {
+        if (empty($result[$key]['needs_change']) || $this->classifyTable($schema, $dao->table_name) !== $source) {
           continue;
         }
         $indexes[$key][$dao->index_name][] = (array) $dao;
@@ -1228,6 +1690,192 @@ class CRM_Collationfix_Analyzer {
   }
 
   /**
+   * Quick count of InnoDB CMS tables with a utf8/utf8mb3 default or any
+   * utf8/utf8mb3 column, for their own, lower-level status check: they
+   * belong to the CMS rather than CiviCRM.
+   *
+   * @return int
+   */
+  public static function countCmsLegacyTables() {
+    $analyzer = new self();
+    $cms = $analyzer->getCms();
+    if (!$cms['available']) {
+      return 0;
+    }
+    $count = 0;
+    foreach ($analyzer->findLegacyTables($cms['database'], self::likePrefix($cms['prefix'])) as $name => $info) {
+      $count += (int) ($info['engine'] === 'InnoDB' && $analyzer->classifyTable($cms['database'], $name) === self::SOURCE_CMS);
+    }
+    return $count;
+  }
+
+  /**
+   * Every table and view in a database, with the group it belongs to.
+   *
+   * @param string $schema
+   *
+   * @return array
+   *   Table key => [name, type ('BASE TABLE', 'VIEW', ...), engine,
+   *   collation, size_bytes, row_count, source (see classifyTable())].
+   */
+  public function getInventory($schema) {
+    if (!isset($this->inventory[$schema])) {
+      $rows = [];
+      $dao = CRM_Core_DAO::executeQuery("
+        SELECT TABLE_NAME AS name, TABLE_TYPE AS type, ENGINE AS engine, TABLE_COLLATION AS collation,
+          (DATA_LENGTH + INDEX_LENGTH) AS total_bytes, TABLE_ROWS AS row_count
+        FROM information_schema.TABLES
+        WHERE TABLE_SCHEMA = %1
+        ORDER BY TABLE_NAME
+      ", [1 => [$schema, 'String']]);
+      while ($dao->fetch()) {
+        $rows[$this->getTableKey($schema, $dao->name)] = [
+          'name' => $dao->name,
+          'type' => (string) $dao->type,
+          'engine' => (string) $dao->engine,
+          'collation' => (string) $dao->collation,
+          'size_bytes' => (int) $dao->total_bytes,
+          'row_count' => (int) $dao->row_count,
+          'source' => $this->classifyTable($schema, $dao->name),
+        ];
+      }
+      $this->inventory[$schema] = $rows;
+    }
+    return $this->inventory[$schema];
+  }
+
+  /**
+   * Default character set and collation of a database: tables created
+   * without naming one inherit them.
+   *
+   * @param string|null $schema
+   *
+   * @return array|null
+   *   ['charset' => ..., 'collation' => ..., 'is_legacy' => bool], or NULL
+   *   when the database cannot be seen.
+   */
+  public function getDatabaseDefaults($schema) {
+    if ($schema === NULL) {
+      return NULL;
+    }
+    $dao = CRM_Core_DAO::executeQuery("
+      SELECT DEFAULT_CHARACTER_SET_NAME AS charset, DEFAULT_COLLATION_NAME AS collation
+      FROM information_schema.SCHEMATA
+      WHERE SCHEMA_NAME = %1
+    ", [1 => [$schema, 'String']]);
+    if (!$dao->fetch()) {
+      return NULL;
+    }
+    return [
+      'charset' => (string) $dao->charset,
+      'collation' => (string) $dao->collation,
+      'is_legacy' => in_array($dao->charset, ['utf8', 'utf8mb3'], TRUE),
+    ];
+  }
+
+  /**
+   * Figures for a group's tab: its tables and views whether or not they are
+   * converted, and the statuses of those analyzed.
+   *
+   * @param string $source
+   * @param array $analysis
+   *   Analysis result; only the group's tables are counted.
+   *
+   * @return array
+   *   tables, views, size_bytes, size_formatted, row_count;
+   *   engines and collations (name => number of tables, most used first);
+   *   analyzed, needs_change, columns, change_bytes, change_size, warnings;
+   *   statuses (status => number of analyzed tables).
+   */
+  public function getSourceStats($source, array $analysis) {
+    $stats = [
+      'tables' => 0,
+      'views' => 0,
+      'size_bytes' => 0,
+      'row_count' => 0,
+      'engines' => [],
+      'collations' => [],
+      'analyzed' => 0,
+      'needs_change' => 0,
+      'columns' => 0,
+      'change_bytes' => 0,
+      'warnings' => 0,
+      'statuses' => array_fill_keys(['legacy', 'collation', 'blocked', 'out_of_scope', 'ok'], 0),
+    ];
+    $database = $this->getSources()[$source]['database'] ?? NULL;
+    if ($database !== NULL) {
+      foreach ($this->getInventory($database) as $row) {
+        if ($row['source'] !== $source) {
+          continue;
+        }
+        if ($row['type'] !== 'BASE TABLE') {
+          $stats['views']++;
+          continue;
+        }
+        $stats['tables']++;
+        $stats['size_bytes'] += $row['size_bytes'];
+        $stats['row_count'] += $row['row_count'];
+        $engine = $row['engine'] !== '' ? $row['engine'] : E::ts('unknown');
+        $stats['engines'][$engine] = ($stats['engines'][$engine] ?? 0) + 1;
+        $collation = $row['collation'] !== '' ? $row['collation'] : E::ts('unknown');
+        $stats['collations'][$collation] = ($stats['collations'][$collation] ?? 0) + 1;
+      }
+    }
+    foreach ($analysis as $item) {
+      if ($item['source'] !== $source) {
+        continue;
+      }
+      $stats['analyzed']++;
+      $stats['statuses'][$item['status']] = ($stats['statuses'][$item['status']] ?? 0) + 1;
+      $stats['warnings'] += (int) !empty($item['warnings']);
+      if ($item['needs_change']) {
+        $stats['needs_change']++;
+        $stats['columns'] += count($item['columns']);
+        $stats['change_bytes'] += $item['size_bytes'] ?? 0;
+      }
+    }
+    arsort($stats['engines']);
+    arsort($stats['collations']);
+    $stats['size_formatted'] = self::formatBytes($stats['size_bytes']);
+    $stats['change_size'] = self::formatBytes($stats['change_bytes']);
+    return $stats;
+  }
+
+  /**
+   * Base tables in the databases of the groups that belong to no group, such
+   * as tables of CiviCRM extensions with another prefix (civirule_*), or
+   * tables beside a CMS with a table prefix. They are not converted.
+   *
+   * @return array
+   *   Table key => [database, name, engine, collation, size_formatted,
+   *   is_legacy (the table default is utf8/utf8mb3)].
+   */
+  public function getUnassignedTables() {
+    $tables = [];
+    $schemas = [$this->database];
+    foreach ($this->getSources() as $source) {
+      if ($source['available'] && $source['database'] !== NULL) {
+        $schemas[] = $source['database'];
+      }
+    }
+    foreach (array_unique($schemas) as $schema) {
+      foreach ($this->getInventory($schema) as $key => $row) {
+        if ($row['source'] === NULL && $row['type'] === 'BASE TABLE') {
+          $tables[$key] = [
+            'database' => $schema,
+            'name' => $row['name'],
+            'engine' => $row['engine'],
+            'collation' => $row['collation'],
+            'size_formatted' => self::formatBytes($row['size_bytes']),
+            'is_legacy' => !$this->isUtf8mb4Collation($row['collation']) && $this->isUtf8Collation($row['collation']),
+          ];
+        }
+      }
+    }
+    return $tables;
+  }
+
+  /**
    * @param int $bytes
    * @return string
    */
@@ -1250,6 +1898,14 @@ class CRM_Collationfix_Analyzer {
    */
   protected function isUtf8Collation($collation) {
     return strpos((string) $collation, 'utf8') === 0;
+  }
+
+  /**
+   * @param string|null $collation
+   * @return bool
+   */
+  protected function isUtf8mb4Collation($collation) {
+    return strpos((string) $collation, self::NEW_CHARSET) === 0;
   }
 
 }

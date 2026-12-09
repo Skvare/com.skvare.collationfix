@@ -102,15 +102,26 @@ function collationfix_civicrm_navigationMenu(&$menu): void {
 /**
  * Implements hook_civicrm_check().
  *
- * Adds a system status warning when tables, or any of their columns, are not
- * yet on utf8mb4.
+ * Adds a system status warning when CiviCRM tables, or any of their columns,
+ * are not yet on utf8mb4, and a notice for CMS tables.
  *
  * @link https://docs.civicrm.org/dev/en/latest/hooks/hook_civicrm_check
  */
 function collationfix_civicrm_check(&$messages, $statusNames, $includeDisabled): void {
-  if ($statusNames && !in_array('collationfixNonUtf8mb4', $statusNames)) {
-    return;
+  if (!$statusNames || in_array('collationfixNonUtf8mb4', $statusNames)) {
+    _collationfix_check_civicrm($messages);
   }
+  if (!$statusNames || in_array('collationfixCmsNonUtf8mb4', $statusNames)) {
+    _collationfix_check_cms($messages);
+  }
+}
+
+/**
+ * Status warning for CiviCRM and log tables still on 3-byte utf8.
+ *
+ * @param array $messages
+ */
+function _collationfix_check_civicrm(&$messages): void {
   try {
     $count = CRM_Collationfix_Analyzer::countNonUtf8mb4Tables();
   }
@@ -127,6 +138,35 @@ function collationfix_civicrm_check(&$messages, $statusNames, $includeDisabled):
       ]),
       E::ts('Tables not on utf8mb4'),
       \Psr\Log\LogLevel::WARNING,
+      'fa-database'
+    );
+  }
+}
+
+/**
+ * Status notice for CMS tables still on 3-byte utf8. Only a notice, because
+ * they belong to the CMS rather than CiviCRM.
+ *
+ * @param array $messages
+ */
+function _collationfix_check_cms(&$messages): void {
+  try {
+    $count = CRM_Collationfix_Analyzer::countCmsLegacyTables();
+    $label = (new CRM_Collationfix_Analyzer())->getCms()['label'];
+  }
+  catch (Exception $e) {
+    return;
+  }
+  if ($count > 0) {
+    $messages[] = new CRM_Utils_Check_Message(
+      'collationfixCmsNonUtf8mb4',
+      E::ts('%1 %2 tables still use the 3-byte utf8 character set, as their default or in some of their columns, so they cannot store emoji and other 4-byte characters. <a href="%3">Review them with Collation Fix</a>.', [
+        1 => $count,
+        2 => $label,
+        3 => CRM_Utils_System::url('civicrm/admin/collationfix', 'reset=1&source=cms'),
+      ]),
+      E::ts('%1 tables not on utf8mb4', [1 => $label]),
+      \Psr\Log\LogLevel::NOTICE,
       'fa-database'
     );
   }

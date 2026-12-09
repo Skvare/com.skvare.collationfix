@@ -16,9 +16,11 @@ class CRM_Collationfix_Converter {
    * @param array $tables
    *   Table keys to convert (see CRM_Collationfix_Analyzer::getTableKey()).
    *   Log tables are queued before the other tables.
-   * @param string|null $targetCollation
-   *   The confirmed target collation. Every task converts to it, even if the
-   *   setting changes while the queue runs.
+   * @param string|array|null $targetCollation
+   *   The confirmed target collations, as
+   *   CRM_Collationfix_Analyzer::getTargetCollations() returns them. Every
+   *   task converts to them, even if the settings change while the queue
+   *   runs.
    * @param array|null $reviewed
    *   Saved analysis from the confirmation screen, keyed by table. When
    *   omitted by a programmatic caller, capture a plan at queue creation.
@@ -27,7 +29,7 @@ class CRM_Collationfix_Converter {
    */
   public static function buildQueue(array $tables, $targetCollation = NULL, ?array $reviewed = NULL) {
     $analyzer = new CRM_Collationfix_Analyzer($targetCollation);
-    $targetCollation = $analyzer->getTargetCollation();
+    $targetCollation = $analyzer->getTargetCollations();
     $tables = $analyzer->orderForConversion($tables);
     $plans = [];
     // Validate all tables before creating a queue. Never replace the plan
@@ -73,7 +75,8 @@ class CRM_Collationfix_Converter {
    *
    * @param CRM_Queue_TaskContext $ctx
    * @param string $table
-   * @param string|null $targetCollation
+   * @param string|array|null $targetCollation
+   *   Pinned target collations; a string from runs queued by version 1.0.
    * @param array|null $plan
    *   Reviewed schema fingerprint and ALTER statement, and the log table
    *   converted earlier in the same run, if any.
@@ -91,9 +94,11 @@ class CRM_Collationfix_Converter {
    * Convert one table, timing the ALTER and recording the outcome.
    *
    * @param string $table
-   *   Table key; "database.table" for a table in a separate logging database.
-   * @param string|null $targetCollation
-   *   Defaults to the target collation setting.
+   *   Table key; "database.table" for a table in a separate logging or CMS
+   *   database.
+   * @param string|array|null $targetCollation
+   *   Target collations, see CRM_Collationfix_Analyzer::__construct().
+   *   Defaults to the target collation settings.
    * @param array|null $plan
    *   Optional reviewed plan. Direct CLI conversion analyzes immediately;
    *   queued conversion must provide its saved plan.

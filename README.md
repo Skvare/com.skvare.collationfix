@@ -1,10 +1,11 @@
 # Collation Fix — utf8mb4 Conversion Toolkit (com.skvare.collationfix)
 
 Audits every `civicrm_*` InnoDB table in the CiviCRM database (and, while
-detailed logging is enabled, its log tables) for legacy `utf8` / `utf8mb3`
-collations, shows exactly what would change (per column), and converts
-selected tables to `utf8mb4` through a queue with progress tracking and a
-permanent audit log.
+detailed logging is enabled, its log tables, and the tables of the CMS it
+runs on: WordPress, Drupal, Backdrop or Joomla) for legacy `utf8` /
+`utf8mb3` collations, shows exactly what would change (per column), and
+converts selected tables to `utf8mb4` through a queue with progress tracking
+and a permanent audit log.
 
 Tables still on 3-byte utf8 cannot store emoji or other 4-byte characters —
 inserts fail with `Incorrect string value` errors. CiviCRM core ships a blunt
@@ -41,23 +42,33 @@ alternative:
   unknown or functional key parts produce a manual-verification warning.
 * **Row format** — converted InnoDB tables move to `ROW_FORMAT=Dynamic`,
   except `Compressed` tables, which keep their compression.
-* **Server context at a glance** — database name, MySQL/MariaDB flavor and
-  version, and the server, database and connection variables that matter
-  for a safe conversion (`character_set_server`, `collation_server`,
-  `character_set_database`, `collation_database`, `character_set_connection`,
+* **One tab per table group** — *CiviCRM*, *CiviCRM logging* and the CMS
+  (for example *WordPress*), each badged with the number of tables that
+  need conversion. Each tab describes its database: name, whether it is
+  the CiviCRM database or a separate one, default character set and
+  collation, which tables are in the group, target collation, number of
+  tables and views, size and rows, engines, table collations, a status
+  breakdown, and tables in that database that belong to no group. All tabs
+  are one form, so a table and its log table still convert in one run.
+  `?source=cms` (or `logging`) opens a tab directly.
+* **CMS tables** — see [CMS tables](#cms-tables).
+* **Server context at a glance** — MySQL/MariaDB flavor and version, and
+  the server and connection variables that matter for a safe conversion
+  (`character_set_server`, `collation_server`, `character_set_connection`,
   `collation_connection`, `innodb_file_per_table`, `innodb_large_prefix`,
   `innodb_default_row_format`, `innodb_page_size`, `max_allowed_packet`)
-  are shown right on the analysis page, each with a help icon explaining
-  what it means for the conversion.
+  are shown on the analysis page, each with a help icon explaining what it
+  means for the conversion. Database defaults are shown on each tab.
 * **Detailed-logging tables** — while CiviCRM's detailed logging is enabled,
   the log tables are analyzed and converted too, in the same database or in
   the separate one named by `CIVICRM_LOGGING_DSN`. See
   [Detailed logging](#detailed-logging).
-* **Scope report** — the analysis page lists CiviCRM tables this tool
-  doesn't convert that still use 3-byte utf8: non-InnoDB `civicrm_*` tables,
-  log tables while logging is disabled or on an engine other than InnoDB or
-  ARCHIVE, and `log_civicrm_*` tables left in the CiviCRM database when
-  logging uses a separate one.
+* **Scope report** — each tab lists the group's tables this tool doesn't
+  convert that still use 3-byte utf8: non-InnoDB `civicrm_*` and CMS
+  tables, log tables while logging is disabled or on an engine other than
+  InnoDB or ARCHIVE, and `log_civicrm_*` tables left in the CiviCRM database
+  when logging uses a separate one. Tables in no group (such as extension
+  tables with another prefix) are listed too, but never converted.
 * **Queue-based execution** — one table per task via `CRM_Queue` with a
   progress bar. A single large ALTER can still exceed a web request timeout;
   use the CLI for large tables and inspect any interrupted audit records.
@@ -79,7 +90,8 @@ alternative:
   request timeout. Same verification and audit log as the UI.
 * **System status check** — warns on the CiviCRM status page while any
   table default or column remains on 3-byte utf8, counting log tables while
-  detailed logging is enabled.
+  detailed logging is enabled. CMS tables get a separate, lower-level
+  notice, because they belong to the CMS.
 
 Works with MySQL 5.7 / 8.x (`utf8_*` and `utf8mb3_*` collation names) and
 MariaDB.
@@ -92,7 +104,8 @@ This is an [extension for CiviCRM](https://docs.civicrm.org/sysadmin/en/latest/c
 * MySQL 5.7 / 8.x or MariaDB, with InnoDB tables.
 * The CiviCRM database user needs the `ALTER` privilege on the CiviCRM
   database, and on the logging database if `CIVICRM_LOGGING_DSN` names a
-  separate one.
+  separate one. To convert CMS tables in their own database, it needs
+  `ALTER` there too.
 * Single-language and multilingual sites are both supported.
 
 ## Installation
@@ -112,24 +125,34 @@ and does not change any other table. Uninstalling drops that table.
 
 ## Getting Started
 
+After installing or updating the extension, clear CiviCRM's caches
+(**Administer → System Settings → Cleanup Caches**, or `cv flush`), so new
+settings such as the *CMS target collation* appear on the settings page.
+
 1. Install and enable the extension (see [Installation](#installation)).
 2. Go to **Administer → System Settings → Collation Fix (utf8mb4)** or visit
    `civicrm/admin/collationfix`.
-3. Optionally pick the **target collation** (default `utf8mb4_unicode_ci`)
-   at **Administer → System Settings → Collation Fix Settings**
-   (`civicrm/admin/setting/collationfix`) or via the *change* link on the
-   analysis page. The list shows the non-binary
-   `utf8mb4` collations your server supports; `_bin` columns always become
-   `utf8mb4_bin`.
-4. Review the analysis: expand any table to see the per-column diff and the
-   exact ALTER statement. Warnings are shown for large tables and risky
-   indexes, and again on the confirmation screen, which also lists tables
-   whose ALTER will fail on the index key limit.
-5. Select tables, then either click **Download selected as .sql** to run the
-   statements manually, or **Review and convert selected tables**.
-6. On the confirmation screen, type the database name to enable execution.
-   The conversion runs as a queue with a progress bar and lands on the
-   conversion log when done.
+3. Optionally pick the **target collation for CiviCRM and logging tables**
+   (default `utf8mb4_unicode_ci`), and the **target collation for CMS
+   tables** (default: the collation the CMS creates its tables with; or the
+   same as CiviCRM's), at
+   **Administer → System Settings → Collation Fix Settings**
+   (`civicrm/admin/setting/collationfix`) or via the *change* link on each
+   tab. The lists show the non-binary `utf8mb4` collations your server
+   supports; `_bin` columns always become `utf8mb4_bin`.
+4. Review each tab: its database details first, then expand any table to
+   see the per-column diff and the exact ALTER statement. Warnings are
+   shown for large tables and risky indexes, and again on the confirmation
+   screen, which also lists tables whose ALTER will fail on the index key
+   limit.
+5. Select tables on any tab (CiviCRM and log tables start selected, CMS
+   tables do not), then either click **Download selected as .sql** to run
+   the statements manually, or **Review and convert selected tables**.
+6. On the confirmation screen, which groups the tables by tab, type the
+   database name, and the name of every separate logging or CMS database
+   the selection alters, to enable execution. The conversion runs as a
+   queue with a progress bar (log tables first, then CiviCRM, then CMS
+   tables) and lands on the conversion log when done.
 
 ## Detailed logging
 
@@ -170,6 +193,62 @@ with `Incorrect string value` (or, without strict SQL mode, the log stores
   often the largest tables in the database; convert them from the command
   line, in a quiet period.
 
+## CMS tables
+
+CiviCRM shares its server, and often its database, with the CMS, whose own
+tables (posts, users, options, plugin and module tables) need utf8mb4 just as
+much. They are on the CMS tab, named after the CMS.
+
+* **Where they are.** The CMS database and table prefix are read from the
+  CMS's own configuration: `$wpdb` / `wp-config.php` for WordPress (the
+  multisite base prefix, so `wp_2_*` tables are included), the `$databases`
+  settings for Drupal 7 and Backdrop, the default connection for Drupal 8 and
+  later, and the application configuration for Joomla. A Drupal prefix array
+  (as used for the CiviCRM Views integration) uses its `default` entry.
+  Without the CMS's configuration, the database from `CIVICRM_UF_DSN` is
+  used.
+* **Which tables.** InnoDB tables starting with the prefix. In the CiviCRM
+  database the `civicrm_*` and log tables are always left to their own
+  groups, even when the CMS has no prefix (its tab then says so, because
+  extension tables with another prefix land on it too). A CMS in its own
+  database with no prefix contributes every table there. Non-InnoDB CMS
+  tables (often MyISAM on old WordPress sites) are listed in the tab's scope
+  report but not converted.
+* **Prefix unknown.** When the CMS is not loaded (for example `cv` without
+  bootstrapping the CMS) and its tables share the CiviCRM database, the
+  prefix cannot be read, so the tab explains that and lists no tables. Open
+  the page in the browser, or run the API through `wp-cli` / `drush`.
+* **Own target collation.** CMS tables convert to the *Target collation:
+  CMS tables* setting. By default that is the collation the CMS creates its
+  tables with, so tables it and its plugins or modules create later match:
+  `utf8mb4_unicode_520_ci` for WordPress where the server has it (or
+  `DB_COLLATE`), `utf8mb4_general_ci` for Drupal and Backdrop (or the
+  configured `collation`), `utf8mb4_unicode_ci` for Joomla. The tab says
+  where its target comes from, and notes when it differs from CiviCRM's.
+* **One collation everywhere.** SQL that compares text columns of CMS and
+  CiviCRM tables (a join, `WHERE`, `IN` or `UNION` on text) fails with
+  *Illegal mix of collations* when their collations differ; joins on IDs
+  are not affected, and a `COLLATE` clause on one side fixes a query. For
+  one collation everywhere, choose *Same as the CiviCRM target collation*,
+  convert the CMS tables (those already on another utf8mb4 collation show
+  as *Other collation*), and configure the CMS to create tables with it
+  (for WordPress, `DB_COLLATE` in `wp-config.php`), or tables its plugins
+  create later will differ again.
+* **Log tables** always use the CiviCRM target collation: CiviCRM creates
+  each log table as a copy of the table it logs, so a separate setting would
+  drift as soon as it creates one.
+* **CMS connection.** The tab shows the character set the CMS connects
+  with, and warns when it is not utf8mb4 (for example `DB_CHARSET` in
+  `wp-config.php`, or Drupal 7 without `'charset' => 'utf8mb4'`): such a CMS
+  still cannot save 4-byte characters after its tables are converted.
+* **Opt-in.** CMS tables start unselected, the confirmation screen calls
+  them out, and a CMS database of its own must be confirmed by name. Back up
+  the CMS tables too. Like CiviCRM core's Views integration, the CMS
+  database is reached through the CiviCRM connection, so it must be on the
+  same server; a database the CiviCRM user cannot read is reported on the
+  tab rather than failing the page.
+* **Standalone** CiviCRM has no CMS tables and no CMS tab.
+
 ## Command Line
 
 For large tables, convert from the command line instead of the browser. The
@@ -190,18 +269,28 @@ cv --user=admin api Collationfix.convert tables=civicrm_contact,civicrm_activity
 # Same API from drush (Drupal) or wp-cli (WordPress).
 drush civicrm-api Collationfix.convert tables=civicrm_contact
 wp civicrm api Collationfix.convert tables=civicrm_contact
+
+# Analyze one group: civicrm, logging or cms. CMS tables need the CMS
+# loaded when they share the CiviCRM database, so use wp-cli or drush.
+wp civicrm api Collationfix.convert dry_run=1 source=cms
+wp civicrm api Collationfix.convert tables=wp_posts,wp_postmeta
 ```
 
-* `tables` — one or more `civicrm_*` InnoDB tables, or log tables while
-  detailed logging is enabled (`database.log_civicrm_*` for a separate
-  logging database), as a comma-separated string or an array. Required
-  unless `dry_run` is set. Every name is checked before anything runs; an
-  unknown name stops the whole call. Log tables are converted first.
+* `tables` — one or more `civicrm_*` InnoDB tables, log tables while
+  detailed logging is enabled, or InnoDB CMS tables, as a comma-separated
+  string or an array. Tables in a separate logging or CMS database are
+  named `database.table` (for example `civicrm_logs.log_civicrm_contact`).
+  Required unless `dry_run` is set. Every name is checked before anything
+  runs; an unknown name stops the whole call. Log tables are converted
+  first, CMS tables last.
+* `source` — with `dry_run`, analyze only one group: `civicrm`, `logging`
+  or `cms`. Results name each table's group in `source`.
 * `dry_run` — return each table's generated statement, columns and warnings
   without executing anything. Without `tables`, every table is analyzed.
   Results also include `blocked`, `errors`, and `schema_fingerprint`.
   Blocked tables have an empty statement and remain marked as needing work.
-* All tables in one call convert to the target collation read at its start.
+* All tables in one call convert to the target collation of their group,
+  read at its start.
 * If any table fails, the call returns an error (non-zero exit from `cv`)
   that still includes every table's result. The other tables are still
   converted, as in the UI queue.
@@ -232,13 +321,13 @@ does not change PHP-FPM, web-server or proxy request limits.
 
 ## Scope / Known Issues
 
-* Operates on the database `CIVICRM_DSN` connects to, and only on tables
-  whose names start with `civicrm_`, plus the detailed-logging tables while
-  logging is enabled (see [Detailed logging](#detailed-logging)). On a
-  shared Drupal/WordPress database the CMS's own tables (`users`, `node`,
-  `sessions`, etc.) are not listed or converted. Neither are extension
-  tables that use another prefix (e.g. CiviRules' `civirule_*`). Convert
-  those separately if needed.
+* Operates on tables whose names start with `civicrm_` in the database
+  `CIVICRM_DSN` connects to, the detailed-logging tables while logging is
+  enabled (see [Detailed logging](#detailed-logging)), and the CMS tables
+  (see [CMS tables](#cms-tables)). Tables in no group, such as extension
+  tables that use another prefix (e.g. CiviRules' `civirule_*`) beside a
+  CMS with a prefix, are listed on their database's tab but not converted.
+  Convert those separately if needed.
 * Views are never listed or altered, including the `civicrm_<table>_<locale>`
   views (e.g. `civicrm_option_value_fr_FR`) that multilingual CiviCRM
   creates. A view's columns take their character set from its base table, so
@@ -273,8 +362,12 @@ They cover SQL parsing, blocked tables, schema drift, queue/form review state,
 audit ordering, verification failures, API results, composite index sizes,
 detailed-logging tables (logging on/off, separate logging database,
 ARCHIVE log tables, conversion order, the scope report, and leaving a table
-unchanged when its log table fails), table statuses, database-qualified
-statements, multilingual query rewriting and the confirmation screen's warnings.
+unchanged when its log table fails), CMS tables (WordPress in the CiviCRM
+database and in its own, no prefix, unknown prefix, unreadable database, own
+target collation pinned in the queue, connection warnings, Drupal 7
+settings, database confirmation), tab figures, table statuses,
+database-qualified statements, multilingual query rewriting and the
+confirmation screen's warnings.
 They complement, rather than replace, conversion tests on disposable MySQL
 and MariaDB databases.
 
@@ -290,6 +383,27 @@ For paid support or help with a conversion, contact
 [Skvare](https://skvare.com).
 
 ## Changelog
+
+### Unreleased
+
+* CMS tables: the tables of WordPress, Drupal, Backdrop or Joomla are
+  analyzed and can be converted, in the CiviCRM database or their own, with
+  their own target collation (by default the one the CMS creates tables
+  with). They start unselected, and a CMS database of its own must be
+  confirmed by name. See [CMS tables](#cms-tables).
+* The analysis page has one tab per table group (CiviCRM, CiviCRM logging,
+  the CMS), each describing its database: default character set and
+  collation, tables and views, size, engines, collations, statuses, the
+  group's out-of-scope tables and tables in no group.
+* The confirmation screen groups the selected tables by tab. Runs convert
+  log tables first, then CiviCRM tables, then CMS tables.
+* `Collationfix.convert` takes `source` to dry-run one group, and reports
+  each table's group.
+* The conversion log shows each table's group.
+* New setting: *Target collation: CMS tables*, which can follow the CMS,
+  follow the CiviCRM target collation, or name a collation. Each tab says
+  where its target comes from, and the CMS tab notes when it differs from
+  CiviCRM's. New status check notice for CMS tables still on utf8.
 
 ### 1.0.1 (2026-12-02)
 
