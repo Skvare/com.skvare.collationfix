@@ -241,7 +241,7 @@ function contains($needle, $text) {
 }
 function refuses(callable $call) {
   try { $call(); }
-  catch (CRM_Core_Exception $e) { return; }
+  catch (CRM_Core_Exception $e) { return $e->getMessage(); }
   throw new Exception('Expected conversion to be refused');
 }
 function hasAlter() {
@@ -582,7 +582,19 @@ $tests['API dry run names log tables and rejects bare names from a separate data
   enableLogging();
   $result = civicrm_api3_collationfix_convert(['dry_run' => 1]);
   expect(!empty($result['values']['test_logs.log_civicrm_probe']['is_log']), 'Dry run omitted the log table');
-  refuses(function () { civicrm_api3_collationfix_convert(['tables' => 'log_civicrm_probe']); });
+  contains('log_civicrm_probe (did you mean test_logs.log_civicrm_probe?)', refuses(function () { civicrm_api3_collationfix_convert(['tables' => 'log_civicrm_probe']); }));
+  $result = civicrm_api3_collationfix_convert(['dry_run' => 1, 'tables' => 'test_database.civicrm_probe,civicrm_probe,test_logs.log_civicrm_probe']);
+  expect(array_keys($result['values']) === ['civicrm_probe', 'test_logs.log_civicrm_probe'], 'Qualified names not keyed as listed: ' . implode(', ', array_keys($result['values'])));
+  $message = refuses(function () { civicrm_api3_collationfix_convert(['tables' => 'civicrm_missing']); });
+  expect(strpos($message, 'did you mean') === FALSE, 'Suggestion for a table that does not exist');
+};
+$tests['API names CMS tables in a separate database with the database'] = function () {
+  enableWordPress('test_cms');
+  $result = civicrm_api3_collationfix_convert(['dry_run' => 1, 'source' => 'cms']);
+  expect(array_keys($result['values']) === ['test_cms.wp_posts'], 'CMS keys wrong: ' . implode(', ', array_keys($result['values'])));
+  expect(array_keys(civicrm_api3_collationfix_convert(['dry_run' => 1, 'tables' => 'test_cms.wp_posts'])['values']) === ['test_cms.wp_posts'], 'Qualified CMS name refused');
+  contains('wp_posts (did you mean test_cms.wp_posts?)', refuses(function () { civicrm_api3_collationfix_convert(['tables' => 'wp_posts']); }));
+  expect(!hasAlter(), 'Refused call altered a table');
 };
 $tests['scope report explains why log tables are not converted'] = function () {
   enableLogging();

@@ -270,19 +270,27 @@ cv --user=admin api Collationfix.convert tables=civicrm_contact,civicrm_activity
 drush civicrm-api Collationfix.convert tables=civicrm_contact
 wp civicrm api Collationfix.convert tables=civicrm_contact
 
-# Analyze one group: civicrm, logging or cms. CMS tables need the CMS
-# loaded when they share the CiviCRM database, so use wp-cli or drush.
+# Analyze one group: civicrm, logging or cms. Use wp-cli or drush for CMS
+# tables, so the CMS is loaded and its tables are found.
 wp civicrm api Collationfix.convert dry_run=1 source=cms
+
+# Name tables as the dry run lists them: bare in the CiviCRM database,
+# "database.table" in a separate logging or CMS database.
 wp civicrm api Collationfix.convert tables=wp_posts,wp_postmeta
+wp civicrm api Collationfix.convert tables=wordpress.wp_posts,wordpress.wp_postmeta
+cv api Collationfix.convert tables=civicrm_logs.log_civicrm_contact,civicrm_contact
 ```
 
 * `tables` — one or more `civicrm_*` InnoDB tables, log tables while
   detailed logging is enabled, or InnoDB CMS tables, as a comma-separated
-  string or an array. Tables in a separate logging or CMS database are
-  named `database.table` (for example `civicrm_logs.log_civicrm_contact`).
-  Required unless `dry_run` is set. Every name is checked before anything
-  runs; an unknown name stops the whole call. Log tables are converted
-  first, CMS tables last.
+  string or an array. Tables in a separate logging or CMS database must be
+  named `database.table` (for example `civicrm_logs.log_civicrm_contact`),
+  just as the conversion form asks for that database's name: a bare name
+  never selects a table there, and the error suggests the full name. Any
+  table may be named `database.table`, so a script can qualify every name;
+  results are keyed by the names a dry run lists. Required unless `dry_run`
+  is set. Every name is checked before anything runs; an unknown name stops
+  the whole call. Log tables are converted first, CMS tables last.
 * `source` — with `dry_run`, analyze only one group: `civicrm`, `logging`
   or `cms`. Results name each table's group in `source`.
 * `dry_run` — return each table's generated statement, columns and warnings
@@ -397,6 +405,9 @@ For paid support or help with a conversion, contact
   group's out-of-scope tables and tables in no group.
 * The confirmation screen groups the selected tables by tab. Runs convert
   log tables first, then CiviCRM tables, then CMS tables.
+* `Collationfix.convert` accepts `database.table` for tables of the CiviCRM
+  database too, and suggests the full name when a bare name is a table in a
+  separate logging or CMS database.
 * `Collationfix.convert` takes `source` to dry-run one group, and reports
   each table's group.
 * The conversion log shows each table's group.

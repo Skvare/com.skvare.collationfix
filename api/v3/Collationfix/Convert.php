@@ -10,7 +10,7 @@ use CRM_Collationfix_ExtensionUtil as E;
 function _civicrm_api3_collationfix_convert_spec(&$spec) {
   $spec['tables'] = [
     'title' => E::ts('Tables'),
-    'description' => E::ts('One or more civicrm_* InnoDB tables, log tables while detailed logging is enabled, or InnoDB CMS tables, as an array or a comma-separated string. Tables in a separate logging or CMS database are named "database.table". Required unless dry_run is set; a dry run without tables analyzes every table.'),
+    'description' => E::ts('One or more civicrm_* InnoDB tables, log tables while detailed logging is enabled, or InnoDB CMS tables, as an array or a comma-separated string. Tables in a separate logging or CMS database must be named "database.table", as a dry run lists them; any table may be. Required unless dry_run is set; a dry run without tables analyzes every table.'),
   ];
   $spec['source'] = [
     'title' => E::ts('Table group'),
@@ -38,8 +38,12 @@ function _civicrm_api3_collationfix_convert_spec(&$spec) {
  * queue. Meant for the command line (cv, drush, wp-cli), where a large table
  * cannot hit a web request timeout.
  *
- * Example:
+ * Examples:
  *   cv api Collationfix.convert tables=civicrm_contact,civicrm_activity
+ *   cv api Collationfix.convert tables=civicrm_logs.log_civicrm_contact
+ *   wp civicrm api Collationfix.convert tables=wordpress.wp_posts
+ *
+ * Tables in a separate logging or CMS database are named "database.table".
  *
  * @param array $params
  *
@@ -61,12 +65,17 @@ function civicrm_api3_collationfix_convert($params) {
   }
 
   // Check every name before converting anything, so a typo cannot leave the
-  // run half-done.
+  // run half-done. Results are keyed by table key, as a dry run lists them.
   $analyzer = new CRM_Collationfix_Analyzer();
-  $unknown = array_diff($tables, array_keys($analyzer->getTables()));
-  if ($unknown) {
-    throw new CRM_Core_Exception(E::ts('Not a table this tool converts: %1. Use the names a dry run lists; log tables are included only while detailed logging is enabled.', [1 => implode(', ', $unknown)]));
+  $resolved = $analyzer->resolveTableNames($tables);
+  if ($resolved['unknown']) {
+    $names = [];
+    foreach ($resolved['unknown'] as $name => $keys) {
+      $names[] = $keys ? E::ts('%1 (did you mean %2?)', [1 => $name, 2 => implode(', ', $keys)]) : $name;
+    }
+    throw new CRM_Core_Exception(E::ts('Not a table this tool converts: %1. Use the names a dry run lists: tables in a separate logging or CMS database as "database.table". Log tables are included only while detailed logging is enabled.', [1 => implode('; ', $names)]));
   }
+  $tables = array_values(array_unique($resolved['keys']));
   if ($source !== '' && !isset($analyzer->getSources()[$source])) {
     throw new CRM_Core_Exception(E::ts('Unknown table group: %1.', [1 => $source]));
   }

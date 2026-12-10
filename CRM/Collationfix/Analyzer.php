@@ -659,6 +659,42 @@ class CRM_Collationfix_Analyzer {
   }
 
   /**
+   * Table keys for table names given to the API: a table key as the analysis
+   * lists it, or "database.table", which also names a table of the CiviCRM
+   * database. A bare name never selects a table in a separate logging or CMS
+   * database, so a command cannot alter a table there without naming its
+   * database, just as the conversion form asks for that database's name.
+   *
+   * @param array $names
+   *
+   * @return array
+   *   ['keys' => [name => table key], 'unknown' => [name => [table keys of
+   *   tables of that name in another database]]].
+   */
+  public function resolveTableNames(array $names) {
+    $tables = $this->getTables();
+    $qualified = $bare = [];
+    foreach (array_keys($tables) as $key) {
+      [$schema, $name] = $this->splitTableKey($key);
+      $qualified["{$schema}.{$name}"] = $key;
+      $bare[$name][] = $key;
+    }
+    $result = ['keys' => [], 'unknown' => []];
+    foreach ($names as $name) {
+      if (isset($tables[$name])) {
+        $result['keys'][$name] = $name;
+      }
+      elseif (isset($qualified[$name])) {
+        $result['keys'][$name] = $qualified[$name];
+      }
+      else {
+        $result['unknown'][$name] = $bare[$name] ?? [];
+      }
+    }
+    return $result;
+  }
+
+  /**
    * @param string $key
    *
    * @return array
